@@ -1,0 +1,138 @@
+name: Judge falsifiable claim
+
+# A solver comments on an issue titled `Cn: ...` with a URL to a zip of a capture bundle
+# (a GitHub attachment, https://github.com/user-attachments/files/.../x.zip, is fine).
+# This runs tools/capture/judge.py against claims/Cn.json, Sigstore-signs the verdict, and
+# posts it back. It never closes the issue. Any plumbing failure posts ERROR, not a verdict.
+# NOTE: issue_comment workflows only fire from the default branch.
+
+on:
+  issue_comment:
+    types: [created, edited]
+
+permissions:
+  contents: read
+  issues: write
+  id-token: write   # Sigstore keyless signing
+
+jobs:
+  judge:
+    if: >-
+      github.event.issue.pull_request == null &&
+      startsWith(github.event.issue.title, 'C') &&
+      contains(github.event.comment.body, '.zip') &&
+      github.event.comment.user.login != 'github-actions[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - run: pip install cryptography
+
+      - uses: sigstore/cosign-installer@v3
+        with:
+          cosign-release: 'v2.4.1'
+
+      - name: Fetch bundle
+        id: fetch
+        continue-on-error: true
+        env:
+          TITLE: ${{ github.event.issue.title }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+        run: |
+          set -euo pipefail
+          CLAIM=$(printf '%s' "$TITLE" | grep -oE '^C[0-9]+' || true)
+          [ -n "$CLAIM" ] || { echo "::error::issue title must start with 'Cn:'"; exit 1; }
+          [ -f "claims/$CLAIM.json" ] || { echo "::error::no claims/$CLAIM.json"; exit 1; }
+          URL=$(printf '%s' "$COMMENT_BODY" | grep -oE 'https://[^ )"<>]+\.zip' | head -1 || true)
+          [ -n "$URL" ] || { echo "::error::no https://...zip URL in comment"; exit 1; }
+          echo "claim=$CLAIM" >> "$GITHUB_OUTPUT"
+          curl -fsSL "$URL" -o bundle.zip
+          sha256sum bundle.zip | tee bundle.sha256
+          echo "bundle_sha256=$(cut -d' ' -f1 bundle.sha256)" >> "$GITHUB_OUTPUT"
+          unzip -o bundle.zip -d bundle
+          find bundle -type f | head -50
+
+      - name: Judge
+        id: judge
+        if: steps.fetch.outcome == 'success'
+        continue-on-error: true
+        env:
+          ISSUE: ${{ github.event.issue.number }}
+          COMMENT_ID: ${{ github.event.comment.id }}
+          BUNDLE_SHA256: ${{ steps.fetch.outputs.bundle_sha256 }}
+        run: |
+          set -euo pipefail
+          python tools/capture/judge.py bundle "claims/${{ steps.fetch.outputs.claim }}.json" verdict.json 2>&1 | tee judge.log
+
+      - name: Error verdict
+        if: steps.fetch.outcome != 'success' || steps.judge.outcome != 'success'
+        env:
+          ISSUE: ${{ github.event.issue.number }}
+          COMMENT_ID: ${{ github.event.comment.id }}
+          CLAIM: ${{ steps.fetch.outputs.claim }}
+        run: |
+          python - <<'EOF'
+          import json, os
+          log = open("judge.log").read() if os.path.exists("judge.log") else "(fetch step failed; see the run log)"
+          json.dump({"claim": os.environ["CLAIM"] or None, "issue": os.environ["ISSUE"],
+                     "comment_id": os.environ["COMMENT_ID"], "verdict": "ERROR",
+                     "log_tail": log[-4000:]}, open("verdict.json", "w"), indent=2)
+          EOF
+
+      - name: Sigstore keyless sign-blob with GHA OIDC
+        run: |
+          set -euo pipefail
+          cosign sign-blob --yes \
+            --bundle verdict.sigstore.json \
+            --output-signature verdict.sig \
+            --output-certificate verdict.crt \
+            verdict.json
+          echo "--- sigstore bundle (truncated) ---"
+          head -c 800 verdict.sigstore.json
+          echo
+
+      - name: Comment verdict on issue
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const v = JSON.parse(fs.readFileSync('verdict.json', 'utf8'));
+            const bundle = fs.readFileSync('verdict.sigstore.json', 'utf8');
+            const repo = `${context.repo.owner}/${context.repo.repo}`;
+            const run = `${context.serverUrl}/${repo}/actions/runs/${context.runId}`;
+            const details = (title, body, lang) =>
+              [`<details><summary>${title}</summary>`, '', '```' + lang, body, '```', '</details>'].join('\n');
+            const summary = v.verdict === 'ERROR'
+              ? [details('log tail', v.log_tail, '')]
+              : [`- verifier exit: \`${v.verifier_exit}\``,
+                 `- canary found: \`${v.canary_found}\``,
+                 `- bundle sha256: \`${v.bundle_sha256}\``,
+                 '', details('verifier output', v.verifier_output + '\n' + v.canary_output, '')];
+            const body = [
+              `### ${v.claim ?? 'claim'} judge verdict: **${v.verdict}**`,
+              '',
+              `Comment ${v.comment_id}, [run](${run}), workflow \`judge_claim.yml\` at \`${process.env.GITHUB_SHA}\`.`,
+              '',
+              ...summary,
+              '',
+              details('verdict.json (signed)', JSON.stringify(v, null, 2), 'json'),
+              details('verdict.sigstore.json', bundle, 'json'),
+              '',
+              '#### Independently re-verify',
+              'Save the two blocks above to `verdict.json` and `verdict.sigstore.json`, then:',
+              '```bash',
+              'cosign verify-blob \\',
+              '  --certificate-oidc-issuer https://token.actions.githubusercontent.com \\',
+              `  --certificate-identity-regexp "https://github.com/${repo}/.github/workflows/judge_claim.yml.*" \\`,
+              '  --bundle verdict.sigstore.json \\',
+              '  verdict.json',
+              '```',
+            ].join('\n');
+            await github.rest.issues.createComment({
+              owner: context.repo.owner, repo: context.repo.repo,
+              issue_number: context.issue.number, body,
+            });

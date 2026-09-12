@@ -1,0 +1,7 @@
+{
+  "claim": "C1",
+  "challenge": "ctf-c1",
+  "expected_running": "485bd4400c97422c3b5c9a748e2336298fb2ad1031bb7ebfa626102917a79856",
+  "canary_prefix": "ctf:",
+  "_": "Public inputs the judge pins (notes/FALSIFIABLE-CLAIMS.md C1). The solver starts the capture with this challenge as the supervisor's EXTRA_CHALLENGE, so head.signed binds it; the canary must appear in a fixed-value transcript field (tools/capture/check_canary.py)."
+}
