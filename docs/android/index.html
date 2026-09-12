@@ -65,7 +65,12 @@ Android starts, and via dm-verity it transitively covers the whole system partit
 <b>only the system partition changed</b>, signed by our key. Standard Key Attestation only binds the app's
 <i>signer</i>; that signer is provably removed here. <b>Open step:</b> proving exactly <i>which</i> APK sits
 in that system partition — against this digest — needs a reproducibly-built system image; see the
-<a href="./boothash/">derivation</a> for the current status.</p>
+<a href="./boothash/">derivation</a> for the current status. <b>Open claim (C1):</b> the digest identifies the
+APK in <code>/system</code>, but Android runs a same-signer copy installed to <code>/data</code> in its place
+without changing the digest — shown on an AOSP emulator, untested on GrapheneOS (whose fs-verity gate on
+system-app updates may refuse it). Stated as a falsifiable claim with a judge in
+<a href="https://github.com/teleport-computer/tee-interop/issues/3">issue #3</a> and
+<a href="https://github.com/teleport-computer/tee-interop/blob/main/notes/FALSIFIABLE-CLAIMS.md">notes/FALSIFIABLE-CLAIMS.md</a>.</p>
 </div>
 
 <h2>The cert chain (Google-rooted, verified offline)</h2>
