@@ -39,7 +39,7 @@ contract GasMeasureTest is Test {
         (bytes memory r, bytes memory s) = X509.parseEcdsaSig(certs[0], sigOff, sigLen);
         (uint256 px, uint256 py) = X509.ecP256Pubkey(certs[1], pkOff);
         bool ok = P256.verifySignatureAllowMalleability(
-            address(p256), hash, _b2u(r), _b2u(s), px, py
+            address(p256), hash, X509.u256(r), X509.u256(s), px, py
         );
         uint256 used = g0 - gasleft();
         console2.log("P-256 link total gas:", used);
@@ -54,8 +54,8 @@ contract GasMeasureTest is Test {
         (uint256 sigOff, uint256 sigLen) = X509.sigContent(certs[1]);
         (, uint256 pkOff,) = X509.spki(certs[2]);
         (bytes memory r, bytes memory s) = X509.parseEcdsaSig(certs[1], sigOff, sigLen);
-        (uint256 rhi, uint256 rlo) = _b2hilo(r);
-        (uint256 shi, uint256 slo) = _b2hilo(s);
+        (uint256 rhi, uint256 rlo) = X509.hilo384(r);
+        (uint256 shi, uint256 slo) = X509.hilo384(s);
         (uint256 xhi, uint256 xlo, uint256 yhi, uint256 ylo) = X509.ecP384Pubkey(certs[2], pkOff);
         bool ok = P384.verify(xhi, xlo, yhi, ylo, uint256(hash), rhi, rlo, shi, slo);
         uint256 used = g0 - gasleft();
@@ -88,18 +88,5 @@ contract GasMeasureTest is Test {
         uint256 used = g0 - gasleft();
         console2.log("leaf extension parse gas:", used);
         assertTrue(lf.deviceLocked);
-    }
-
-    function _b2u(bytes memory b) private pure returns (uint256 v) {
-        for (uint256 i = 0; i < b.length; i++) v = (v << 8) | uint8(b[i]);
-    }
-
-    function _b2hilo(bytes memory b) private pure returns (uint256 hi, uint256 lo) {
-        uint256 pad = 48 - b.length;
-        for (uint256 i = 0; i < 48; i++) {
-            uint8 bv = i < pad ? 0 : uint8(b[i - pad]);
-            if (i < 16) hi = (hi << 8) | bv;
-            else lo = (lo << 8) | bv;
-        }
     }
 }

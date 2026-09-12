@@ -40,9 +40,24 @@ library DER {
         (valLen, valOff) = readLength(data, off + 1);
     }
 
+    /// Read a possibly high-tag-number tag at `off`: returns the tag number and
+    /// the offset of the length octets.
+    function readTag(bytes memory data, uint256 off) internal pure returns (uint256 tagNum, uint256 lenOff) {
+        tagNum = uint8(data[off]) & 0x1f;
+        lenOff = off + 1;
+        if (tagNum != 0x1f) return (tagNum, lenOff);
+        tagNum = 0;
+        uint8 b;
+        do {
+            b = uint8(data[lenOff++]);
+            tagNum = (tagNum << 7) | (b & 0x7f);
+        } while (b & 0x80 != 0);
+    }
+
     /// Return the offset of the next sibling TLV.
     function skip(bytes memory data, uint256 off) internal pure returns (uint256) {
-        (, uint256 valOff, uint256 valLen) = readTLV(data, off);
+        (, uint256 lenOff) = readTag(data, off);
+        (uint256 valLen, uint256 valOff) = readLength(data, lenOff);
         return valOff + valLen;
     }
 

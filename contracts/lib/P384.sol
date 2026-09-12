@@ -353,6 +353,22 @@ library P384 {
         uint256 shi,
         uint256 slo
     ) internal view returns (bool) {
+        return verify(pubXhi, pubXlo, pubYhi, pubYlo, 0, msgHash, rhi, rlo, shi, slo);
+    }
+
+    /// @notice Same, with a 384-bit message hash (ecdsa-with-SHA384) as (hi128, lo256).
+    function verify(
+        uint256 pubXhi,
+        uint256 pubXlo,
+        uint256 pubYhi,
+        uint256 pubYlo,
+        uint256 ehi,
+        uint256 elo,
+        uint256 rhi,
+        uint256 rlo,
+        uint256 shi,
+        uint256 slo
+    ) internal view returns (bool) {
         C384Elm memory pub = C384Elm({xhi: pubXhi, xlo: pubXlo, yhi: pubYhi, ylo: pubYlo});
         C384Elm memory g = C384Elm({xhi: gxhi, xlo: gxlo, yhi: gyhi, ylo: gylo});
         (shi, slo) = oinv(shi, slo);
@@ -360,7 +376,7 @@ library P384 {
         uint256 ulo;
         uint256 vhi;
         uint256 vlo;
-        (uhi, ulo) = omul(0, msgHash, shi, slo);
+        (uhi, ulo) = omul(ehi, elo, shi, slo);
         (vhi, vlo) = omul(rhi, rlo, shi, slo);
         cmul(g, uhi, ulo);
         cmul(pub, vhi, vlo);

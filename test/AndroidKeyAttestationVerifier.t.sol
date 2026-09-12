@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.21;
 
-import {Test} from "forge-std/Test.sol";
+import {Test, console2} from "forge-std/Test.sol";
 import {AndroidKeyAttestationVerifier} from "../contracts/AndroidKeyAttestationVerifier.sol";
+import {X509} from "../contracts/lib/X509.sol";
+import {P256Verifier} from "./vendor/P256Verifier.sol";
 
 /// @dev Exercises AndroidKeyAttestationVerifier against a real Pixel 6 (oriole,
 /// Android 16, Titan M2 StrongBox) cert chain captured 2026-05-20.
 /// The proof is built off-chain via `tools/android_keyattest/build_proof.py`
-/// invoked through `forge test --ffi`.
+/// invoked through `forge test --ffi`. Forge ships no 0x100 precompile, so the
+/// daimo/Ledger pure-Solidity RIP-7212 verifier is etched there.
 contract AndroidKeyAttestationVerifierTest is Test {
     AndroidKeyAttestationVerifier verifier;
 
@@ -31,10 +34,15 @@ contract AndroidKeyAttestationVerifierTest is Test {
     string constant APPLIANCE_PEM = "test/fixtures/pixel6a_appliance_yellow.pem";
 
     function setUp() public {
+        vm.etch(address(0x100), address(new P256Verifier()).code);
         bytes32[] memory roots = new bytes32[](2);
         roots[0] = PIXEL6_ROOT_FP;
         roots[1] = APPLIANCE_ROOT_FP;
         verifier = new AndroidKeyAttestationVerifier(roots, false);
+    }
+
+    function _decode(bytes memory proof) internal pure returns (AndroidKeyAttestationVerifier.AndroidProof memory) {
+        return abi.decode(proof, (AndroidKeyAttestationVerifier.AndroidProof));
     }
 
     function _buildProof(string memory challenge) internal returns (bytes memory) {
@@ -192,5 +200,123 @@ contract AndroidKeyAttestationVerifierTest is Test {
             )
         );
         verifier.verify(proof);
+    }
+
+    // --- On-chain chain-signature verification ---
+
+    function test_TamperedLinkSignatureRejected() public {
+        AndroidKeyAttestationVerifier.AndroidProof memory p = _decode(_buildProof(CAPTURED_CHALLENGE));
+        // Last byte of a DER cert is the last byte of its signature (s for ECDSA).
+        p.certs[1][p.certs[1].length - 1] ^= 0x01;
+        vm.expectRevert(abi.encodeWithSelector(AndroidKeyAttestationVerifier.BadChain.selector, 1));
+        verifier.verify(abi.encode(p));
+    }
+
+    function test_TamperedLeafSignatureRejected() public {
+        AndroidKeyAttestationVerifier.AndroidProof memory p = _decode(_buildProof(CAPTURED_CHALLENGE));
+        p.certs[0][p.certs[0].length - 1] ^= 0x01;
+        vm.expectRevert(abi.encodeWithSelector(AndroidKeyAttestationVerifier.BadChain.selector, 0));
+        verifier.verify(abi.encode(p));
+    }
+
+    function test_ChallengeMismatchRejected() public {
+        AndroidKeyAttestationVerifier.AndroidProof memory p = _decode(_buildProof(CAPTURED_CHALLENGE));
+        p.challenge = "edge-tee-pixel6-agree-key-20260525";
+        vm.expectRevert(AndroidKeyAttestationVerifier.ChallengeMismatch.selector);
+        verifier.verify(abi.encode(p));
+    }
+
+    function test_ParsedFieldsMustMatchLeaf() public {
+        AndroidKeyAttestationVerifier.AndroidProof memory p = _decode(_buildProof(CAPTURED_CHALLENGE));
+        p.parsed.osPatchLevel = 209912;
+        vm.expectRevert(AndroidKeyAttestationVerifier.ParsedMismatch.selector);
+        verifier.verify(abi.encode(p));
+
+        p = _decode(_buildProof(CAPTURED_CHALLENGE));
+        p.parsed.verifiedBootHash = bytes32(uint256(PIXEL6_VBH) ^ 1);
+        vm.expectRevert(AndroidKeyAttestationVerifier.ParsedMismatch.selector);
+        verifier.verify(abi.encode(p));
+
+        p = _decode(_buildProof(CAPTURED_CHALLENGE));
+        p.parsed.leafPubkey[10] ^= 0x01;
+        vm.expectRevert(AndroidKeyAttestationVerifier.ParsedMismatch.selector);
+        verifier.verify(abi.encode(p));
+    }
+
+    function test_RootSwappedForForeignSelfSigned() public {
+        AndroidKeyAttestationVerifier.AndroidProof memory p = _decode(_buildProof(CAPTURED_CHALLENGE));
+        AndroidKeyAttestationVerifier.AndroidProof memory q =
+            _decode(_buildProofFrom(APPLIANCE_PEM, APPLIANCE_CHALLENGE));
+        p.certs[3] = q.certs[4];
+
+        bytes32[] memory roots = new bytes32[](1);
+        roots[0] = PIXEL6_ROOT_FP;
+        AndroidKeyAttestationVerifier pinned = new AndroidKeyAttestationVerifier(roots, false);
+        vm.expectRevert(
+            abi.encodeWithSelector(AndroidKeyAttestationVerifier.RootNotAllowed.selector, APPLIANCE_ROOT_FP)
+        );
+        pinned.verify(abi.encode(p));
+
+        // Even with that root pinned too, the RSA-signed intermediate cannot chain to a P-384 root.
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                AndroidKeyAttestationVerifier.UnsupportedLink.selector,
+                2,
+                X509.SigAlgo.RsaPkcs1v15Sha256,
+                X509.PubkeyAlgo.EcdsaP384
+            )
+        );
+        verifier.verify(abi.encode(p));
+    }
+
+    function test_ChainTooShort() public {
+        AndroidKeyAttestationVerifier.AndroidProof memory p = _decode(_buildProof(CAPTURED_CHALLENGE));
+        bytes[] memory one = new bytes[](1);
+        one[0] = p.certs[3];
+        p.certs = one;
+        vm.expectRevert(AndroidKeyAttestationVerifier.ChainTooShort.selector);
+        verifier.verify(abi.encode(p));
+    }
+
+    // --- Gas ---
+
+    function test_GasReport() public {
+        bytes memory proof = _buildProof(CAPTURED_CHALLENGE);
+        uint256 g0 = gasleft();
+        verifier.verify(proof);
+        console2.log("verify() pixel6_strongbox (P256+P384/SHA256+RSA):", g0 - gasleft());
+
+        g0 = gasleft();
+        verifier.verifyAndCache(proof);
+        console2.log("verifyAndCache() pixel6_strongbox, cold:", g0 - gasleft());
+        g0 = gasleft();
+        verifier.verifyAndCache(proof);
+        console2.log("verifyAndCache() pixel6_strongbox, warm:", g0 - gasleft());
+        g0 = gasleft();
+        verifier.verify(proof);
+        console2.log("verify() pixel6_strongbox after cache:", g0 - gasleft());
+
+        proof = _buildProofFrom(APPLIANCE_PEM, APPLIANCE_CHALLENGE);
+        verifier.addAllowedBootHash(APPLIANCE_VBH);
+        g0 = gasleft();
+        verifier.verifyAllowlisted(proof);
+        console2.log("verifyAllowlisted() pixel6a_appliance_yellow (2xP256+2xP384/SHA384):", g0 - gasleft());
+
+        AndroidKeyAttestationVerifier.AndroidProof memory p = _decode(proof);
+        for (uint256 i = 1; i + 1 < p.certs.length; i++) {
+            g0 = gasleft();
+            verifier.cacheLink(p.certs[i], p.certs[i + 1]);
+            console2.log("cacheLink() appliance link", i, g0 - gasleft());
+        }
+        g0 = gasleft();
+        verifier.verifyAllowlisted(proof);
+        console2.log("verifyAllowlisted() pixel6a_appliance_yellow after cacheLink:", g0 - gasleft());
+    }
+
+    function test_CacheLinkRejectsBadLink() public {
+        AndroidKeyAttestationVerifier.AndroidProof memory p = _decode(_buildProof(CAPTURED_CHALLENGE));
+        vm.expectRevert(abi.encodeWithSelector(AndroidKeyAttestationVerifier.BadChain.selector, 0));
+        verifier.cacheLink(p.certs[0], p.certs[2]);
+        assertEq(verifier.linkCache(keccak256(p.certs[0])), bytes32(0));
     }
 }

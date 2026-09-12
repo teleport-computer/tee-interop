@@ -24,7 +24,7 @@ contract LinkMeasure {
         (bytes memory r, bytes memory s) = X509.parseEcdsaSig(c, sigOff, sigLen);
         (uint256 px, uint256 py) = X509.ecP256Pubkey(pp, pkOff);
         return P256.verifySignatureAllowMalleability(
-            p256Verifier, hash, _b2u(r), _b2u(s), px, py
+            p256Verifier, hash, X509.u256(r), X509.u256(s), px, py
         );
     }
 
@@ -34,8 +34,8 @@ contract LinkMeasure {
         (uint256 sigOff, uint256 sigLen) = X509.sigContent(c);
         (, uint256 pkOff,) = X509.spki(pp);
         (bytes memory r, bytes memory s) = X509.parseEcdsaSig(c, sigOff, sigLen);
-        (uint256 rhi, uint256 rlo) = _b2hilo(r);
-        (uint256 shi, uint256 slo) = _b2hilo(s);
+        (uint256 rhi, uint256 rlo) = X509.hilo384(r);
+        (uint256 shi, uint256 slo) = X509.hilo384(s);
         (uint256 xhi, uint256 xlo, uint256 yhi, uint256 ylo) = X509.ecP384Pubkey(pp, pkOff);
         return P384.verify(xhi, xlo, yhi, ylo, uint256(hash), rhi, rlo, shi, slo);
     }
@@ -48,18 +48,5 @@ contract LinkMeasure {
         bytes memory sig = X509.rsaSig(c, sigOff, sigLen);
         (bytes memory m, bytes memory e) = X509.rsaPubkey(pp, pkOff);
         return RsaVerify.pkcs1Sha256(hash, sig, e, m);
-    }
-
-    function _b2u(bytes memory b) private pure returns (uint256 v) {
-        for (uint256 i = 0; i < b.length; i++) v = (v << 8) | uint8(b[i]);
-    }
-
-    function _b2hilo(bytes memory b) private pure returns (uint256 hi, uint256 lo) {
-        uint256 pad = 48 - b.length;
-        for (uint256 i = 0; i < 48; i++) {
-            uint8 bv = i < pad ? 0 : uint8(b[i - pad]);
-            if (i < 16) hi = (hi << 8) | bv;
-            else lo = (lo << 8) | bv;
-        }
     }
 }

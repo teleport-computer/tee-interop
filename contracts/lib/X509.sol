@@ -31,6 +31,7 @@ import {DER} from "./DER.sol";
 ///   P-384 (secp384r1):  1.3.132.0.34         (DER OID bytes: 2B 81 04 00 22)
 library X509 {
     bytes constant SIG_OID_ECDSA_SHA256 = hex"06082a8648ce3d040302";
+    bytes constant SIG_OID_ECDSA_SHA384 = hex"06082a8648ce3d040303";
     bytes constant SIG_OID_RSA_SHA256 = hex"06092a864886f70d01010b";
     bytes constant CURVE_OID_P256 = hex"06082a8648ce3d030107";
     bytes constant CURVE_OID_P384 = hex"06052b81040022";
@@ -38,7 +39,8 @@ library X509 {
     enum SigAlgo {
         Unknown,
         EcdsaSha256, // curve inferred from signer's pubkey
-        RsaPkcs1v15Sha256
+        RsaPkcs1v15Sha256,
+        EcdsaSha384
     }
 
     enum PubkeyAlgo {
@@ -68,12 +70,14 @@ library X509 {
         sigBitOff = DER.skip(cert, sigAlgoOff);
     }
 
-    /// @notice Return SHA-256 of the TBS TLV bytes (including its header).
-    function sha256TBS(bytes memory cert) internal pure returns (bytes32) {
+    /// @notice The TBS TLV bytes (including its header) — the signed message.
+    function tbs(bytes memory cert) internal pure returns (bytes memory) {
         (uint256 tbsOff, uint256 tbsEnd,,) = splitOuter(cert);
-        bytes memory tbs = new bytes(tbsEnd - tbsOff);
-        for (uint256 i = 0; i < tbs.length; i++) tbs[i] = cert[tbsOff + i];
-        return sha256(tbs);
+        return DER.slice(cert, tbsOff, tbsEnd - tbsOff);
+    }
+
+    function sha256TBS(bytes memory cert) internal pure returns (bytes32) {
+        return sha256(tbs(cert));
     }
 
     /// @notice Identify the signature algorithm.
@@ -82,6 +86,7 @@ library X509 {
         (, uint256 algoBodyOff,) = DER.readTLV(cert, sigAlgoOff);
         // First child of the AlgorithmIdentifier SEQUENCE is the OID.
         if (_matches(cert, algoBodyOff, SIG_OID_ECDSA_SHA256)) return SigAlgo.EcdsaSha256;
+        if (_matches(cert, algoBodyOff, SIG_OID_ECDSA_SHA384)) return SigAlgo.EcdsaSha384;
         if (_matches(cert, algoBodyOff, SIG_OID_RSA_SHA256)) return SigAlgo.RsaPkcs1v15Sha256;
         return SigAlgo.Unknown;
     }
@@ -108,12 +113,7 @@ library X509 {
         pure
         returns (PubkeyAlgo algo, uint256 contentOff, uint256 contentLen)
     {
-        (uint256 tbsOff,, ,) = splitOuter(cert);
-        // TBS body.
-        (, uint256 tbsBodyOff, uint256 tbsBodyLen) = DER.readTLV(cert, tbsOff);
-        // After the optional version wrapper, SPKI is the 6th non-version child
-        // (serial, sigAlgo, issuer, validity, subject, SPKI) — index 5.
-        uint256 spkiOff = _tbsChild(cert, tbsBodyOff, tbsBodyOff + tbsBodyLen, 5);
+        uint256 spkiOff = _spkiOff(cert);
         (, uint256 spkiBodyOff,) = DER.readTLV(cert, spkiOff);
         // Children: AlgorithmIdentifier, BIT STRING.
         (, uint256 algIdBodyOff,) = DER.readTLV(cert, spkiBodyOff);
@@ -125,6 +125,20 @@ library X509 {
         require(uint8(cert[bitsOff]) == 0x00, "X509: spki unused bits");
         contentOff = bitsOff + 1;
         contentLen = bitsLen - 1;
+    }
+
+    /// @notice The whole SubjectPublicKeyInfo TLV, DER-encoded.
+    function spkiDer(bytes memory cert) internal pure returns (bytes memory) {
+        uint256 spkiOff = _spkiOff(cert);
+        return DER.slice(cert, spkiOff, DER.skip(cert, spkiOff) - spkiOff);
+    }
+
+    function _spkiOff(bytes memory cert) private pure returns (uint256) {
+        (uint256 tbsOff,, ,) = splitOuter(cert);
+        (, uint256 tbsBodyOff, uint256 tbsBodyLen) = DER.readTLV(cert, tbsOff);
+        // After the optional version wrapper, SPKI is the 6th non-version child
+        // (serial, sigAlgo, issuer, validity, subject, SPKI) — index 5.
+        return _tbsChild(cert, tbsBodyOff, tbsBodyOff + tbsBodyLen, 5);
     }
 
     // ---- ECDSA signature parsing (DER SEQUENCE{INTEGER r, INTEGER s}) ----
@@ -145,6 +159,23 @@ library X509 {
         r = _readPositiveInteger(cert, rOff);
         uint256 sOff = DER.skip(cert, rOff);
         s = _readPositiveInteger(cert, sOff);
+    }
+
+    /// @notice Big-endian bytes (≤ 32) → uint256, for P-256 r/s.
+    function u256(bytes memory b) internal pure returns (uint256 v) {
+        require(b.length <= 32, "X509: int > 256 bits");
+        for (uint256 i = 0; i < b.length; i++) v = (v << 8) | uint8(b[i]);
+    }
+
+    /// @notice Big-endian bytes (≤ 48) → (hi128, lo256), for P-384 r/s.
+    function hilo384(bytes memory b) internal pure returns (uint256 hi, uint256 lo) {
+        require(b.length <= 48, "X509: int > 384 bits");
+        uint256 pad = 48 - b.length;
+        for (uint256 i = 0; i < 48; i++) {
+            uint8 bv = i < pad ? 0 : uint8(b[i - pad]);
+            if (i < 16) hi = (hi << 8) | bv;
+            else lo = (lo << 8) | bv;
+        }
     }
 
     // ---- EC pubkey parsing (uncompressed: 0x04 || X || Y) ----

@@ -2,25 +2,33 @@
 pragma solidity ^0.8.21;
 
 import {IVerifier} from "./IVerifier.sol";
+import {X509} from "./lib/X509.sol";
+import {P256} from "./lib/P256.sol";
+import {P384} from "./lib/P384.sol";
+import {RsaVerify} from "./lib/RsaVerify.sol";
+import {Sha384} from "./lib/Sha384.sol";
+import {AndroidAttest} from "./lib/AndroidAttest.sol";
 
 /// @title AndroidKeyAttestationVerifier
 /// @notice IVerifier adapter for Android Key Attestation (Pixel 6+ Titan M2 / StrongBox).
 ///
 /// The proof is the device-produced cert chain (leaf with attestation extension,
-/// intermediates, root) plus the parsed extension data. The verifier:
-///   1. Validates the chain against an owner-pinned set of Google attestation roots.
-///   2. Parses the Android Key Attestation extension (OID 1.3.6.1.4.1.11129.2.1.17).
+/// intermediates, root) plus the host's parse of the extension. The verifier:
+///   1. Requires the top cert to be an owner-pinned Google attestation root.
+///   2. Parses the leaf's Android Key Attestation extension
+///      (OID 1.3.6.1.4.1.11129.2.1.17) on-chain and requires the host's parse
+///      to match it exactly.
 ///   3. Enforces policy: verifiedBootState == Verified, deviceLocked == true.
-///   4. Returns:
+///   4. Verifies every chain link's signature on-chain
+///      (ECDSA-P256/SHA-256, ECDSA-P384/SHA-256 or SHA-384, RSA-4096 PKCS#1v1.5/SHA-256).
+///   5. Returns:
 ///        codeId   = sha256 of attestationApplicationId.signingCert     (identifies the app)
-///        pubkey   = leaf's subject public key                          (the per-node key)
+///        pubkey   = leaf's SubjectPublicKeyInfo                        (the per-node key)
 ///        userData = the attestation challenge                          (replay-protection)
-///
-/// On-chain X.509 chain verification (ECDSA-P256/P384 + RSA-4096 PKCS#1v1.5)
-/// is intentionally stubbed in this skeleton. See `_verifyChain` for the contract
-/// the host-side proof builder maintains, and the accompanying tests for the
-/// FFI-bridged reference implementation in `tools/android_keyattest_proof.py`.
 contract AndroidKeyAttestationVerifier is IVerifier {
+    /// RIP-7212 secp256r1 verification precompile.
+    address constant P256_VERIFY = address(0x100);
+
     /// SHA-256 fingerprint of each pinned Google attestation root certificate.
     /// Pinned in storage so the owner can rotate as Google rotates roots.
     mapping(bytes32 => bool) public allowedRootFingerprints;
@@ -40,6 +48,12 @@ contract AndroidKeyAttestationVerifier is IVerifier {
     /// one afterwards, so multiple legitimate versions can be live at once.
     mapping(bytes32 => bool) public allowedBootHashes;
 
+    /// keccak256(child DER) → keccak256(parent DER) for chain links whose
+    /// signature has already been verified on-chain. Records only the fact
+    /// "child is validly signed by parent"; root pinning and the leaf link are
+    /// re-checked on every proof, so anyone may populate it.
+    mapping(bytes32 => bytes32) public linkCache;
+
     address public owner;
 
     /// When true this is an explicitly-marked TESTNET instance: it still runs
@@ -58,11 +72,8 @@ contract AndroidKeyAttestationVerifier is IVerifier {
         /// The challenge bytes that the verifier expects to find at
         /// `KeyDescription.attestationChallenge` in the leaf's extension.
         bytes challenge;
-        /// Caller-supplied parse of the leaf's KeyDescription. These MUST
-        /// match what an on-chain re-parse of `certs[0]` would yield once
-        /// X.509 + extension parsing lands. Until then, treated as untrusted
-        /// hints that the host-side proof builder filled in and the test
-        /// harness validates via FFI.
+        /// Host-side parse of the leaf's KeyDescription. Must equal the
+        /// on-chain parse of `certs[0]` field for field, else the proof reverts.
         ParsedKeyDescription parsed;
     }
 
@@ -88,7 +99,7 @@ contract AndroidKeyAttestationVerifier is IVerifier {
         bytes32 appCertSha256;
         /// YYYYMM packed into a uint32 (e.g. 202604).
         uint32 osPatchLevel;
-        /// Leaf's subject public key, X9.62 uncompressed (0x04 || X || Y) for EC.
+        /// Leaf's SubjectPublicKeyInfo, DER-encoded.
         bytes leafPubkey;
     }
 
@@ -102,9 +113,11 @@ contract AndroidKeyAttestationVerifier is IVerifier {
     event BootHashRemoved(bytes32 indexed verifiedBootHash);
 
     error NotOwner();
-    error EmptyChain();
+    error ChainTooShort();
     error RootNotAllowed(bytes32 sha256Fingerprint);
-    error BadChain();
+    error BadChain(uint256 link);
+    error UnsupportedLink(uint256 link, X509.SigAlgo sig, X509.PubkeyAlgo key);
+    error ParsedMismatch();
     error VerifiedBootStateRejected(uint8 state);
     error DeviceNotLocked();
     error AppCertNotAllowed(bytes32 certSha256);
@@ -177,12 +190,25 @@ contract AndroidKeyAttestationVerifier is IVerifier {
         return _verifyProof(proof, bytes32(0));
     }
 
+    /// @notice `verify()` plus caching of every intermediate link, so later
+    /// proofs under the same intermediates pay only for the leaf link.
     function verifyAndCache(bytes calldata proof)
         external
         override
         returns (bytes32 codeId, bytes memory pubkey, bytes memory userData)
     {
-        return _verifyProof(proof, bytes32(0));
+        (codeId, pubkey, userData) = _verifyProof(proof, bytes32(0));
+        bytes[] memory certs = abi.decode(proof, (AndroidProof)).certs;
+        for (uint256 i = 1; i + 1 < certs.length; i++) {
+            linkCache[keccak256(certs[i])] = keccak256(certs[i + 1]);
+        }
+    }
+
+    /// @notice Verify and cache a single link, for chains too expensive to
+    /// cache in one transaction.
+    function cacheLink(bytes calldata child, bytes calldata parent) external {
+        if (!_verifyLink(0, child, parent)) revert BadChain(0);
+        linkCache[keccak256(child)] = keccak256(parent);
     }
 
     /// @notice Pin the exact OS image. `expectedVerifiedBootHash` is the AVB
@@ -221,25 +247,14 @@ contract AndroidKeyAttestationVerifier is IVerifier {
     {
         AndroidProof memory p = abi.decode(proof, (AndroidProof));
 
-        // 1. Chain non-empty
-        if (p.certs.length == 0) revert EmptyChain();
+        if (p.certs.length < 2) revert ChainTooShort();
 
-        // 2. Top of chain matches a pinned root fingerprint
         bytes32 rootFp = sha256(p.certs[p.certs.length - 1]);
         if (!allowedRootFingerprints[rootFp]) revert RootNotAllowed(rootFp);
 
-        // 3. Chain link signatures
-        // TODO(skeleton): ECDSA-P256 / ECDSA-P384 / RSA-PKCS1v15 verification of
-        // each link. Pixel-6-era chains: leaf and intermediates are P-256, root
-        // is P-256 or P-384 depending on which of Google's two roots is in use.
-        // The Python reference verifier in tools/android_keyattest_proof.py
-        // performs this check off-chain; on-chain ports of these primitives
-        // exist (e.g. automata-dcap-attestation, ZeroPool's ecrecover-p256)
-        // and slot in here without touching the surrounding logic.
-        if (!_verifyChain(p.certs)) revert BadChain();
-
-        // 4. Extension-derived policy
-        ParsedKeyDescription memory kd = p.parsed;
+        (ParsedKeyDescription memory kd, bytes memory challenge) = _parseLeaf(p.certs[0]);
+        if (keccak256(abi.encode(kd)) != keccak256(abi.encode(p.parsed))) revert ParsedMismatch();
+        if (keccak256(challenge) != keccak256(p.challenge)) revert ChallengeMismatch();
 
         if (expectedVerifiedBootHash == bytes32(0)) {
             // OEM-rooted path: require Verified (green) — Google/OEM factory key.
@@ -272,12 +287,7 @@ contract AndroidKeyAttestationVerifier is IVerifier {
             revert OsPatchLevelTooLow(kd.osPatchLevel, minOsPatchLevel);
         }
 
-        // 5. Challenge in proof matches challenge declared in leaf extension.
-        // TODO(skeleton): once on-chain extension parsing is in place, re-derive
-        // the challenge from p.certs[0] and compare against p.challenge. For
-        // now, the host-side proof builder asserts this equality, and tests
-        // exercise both equal- and mismatching-challenge cases.
-        if (!_challengeMatchesLeaf(p)) revert ChallengeMismatch();
+        _verifyChain(p.certs);
 
         // Code identity: the OS+app image digest for the pinned path; the app
         // signing-cert hash for the OEM-rooted path.
@@ -290,13 +300,58 @@ contract AndroidKeyAttestationVerifier is IVerifier {
         return (codeId, kd.leafPubkey, userData);
     }
 
-    /// @dev Stubbed. See top-level comment.
-    function _verifyChain(bytes[] memory) internal pure returns (bool) {
-        return true;
+    function _parseLeaf(bytes memory leaf)
+        private
+        pure
+        returns (ParsedKeyDescription memory kd, bytes memory challenge)
+    {
+        AndroidAttest.LeafFields memory lf = AndroidAttest.parseLeaf(leaf);
+        kd = ParsedKeyDescription({
+            attestationSecurityLevel: lf.attestationSecurityLevel,
+            keyMintSecurityLevel: lf.keyMintSecurityLevel,
+            verifiedBootState: lf.verifiedBootState,
+            deviceLocked: lf.deviceLocked,
+            verifiedBootHash: lf.verifiedBootHash,
+            verifiedBootKey: lf.verifiedBootKey,
+            appCertSha256: lf.appCertSha256,
+            osPatchLevel: lf.osPatchLevel,
+            leafPubkey: X509.spkiDer(leaf)
+        });
+        challenge = lf.challenge;
     }
 
-    /// @dev Stubbed. See top-level comment.
-    function _challengeMatchesLeaf(AndroidProof memory) internal pure returns (bool) {
-        return true;
+    /// Every link child=certs[i] must be signed by parent=certs[i+1]; the root
+    /// itself is trusted by fingerprint only. Cached links are skipped.
+    function _verifyChain(bytes[] memory certs) private view {
+        for (uint256 i = 0; i + 1 < certs.length; i++) {
+            if (linkCache[keccak256(certs[i])] == keccak256(certs[i + 1])) continue;
+            if (!_verifyLink(i, certs[i], certs[i + 1])) revert BadChain(i);
+        }
+    }
+
+    function _verifyLink(uint256 i, bytes memory child, bytes memory parent) private view returns (bool) {
+        X509.SigAlgo sig = X509.sigAlgo(child);
+        (X509.PubkeyAlgo key, uint256 pkOff,) = X509.spki(parent);
+        (uint256 sigOff, uint256 sigLen) = X509.sigContent(child);
+        bytes memory tbs = X509.tbs(child);
+
+        if (sig == X509.SigAlgo.RsaPkcs1v15Sha256 && key == X509.PubkeyAlgo.Rsa) {
+            (bytes memory m, bytes memory e) = X509.rsaPubkey(parent, pkOff);
+            return RsaVerify.pkcs1Sha256(sha256(tbs), X509.rsaSig(child, sigOff, sigLen), e, m);
+        }
+        if (sig == X509.SigAlgo.EcdsaSha256 && key == X509.PubkeyAlgo.EcdsaP256) {
+            (bytes memory r, bytes memory s) = X509.parseEcdsaSig(child, sigOff, sigLen);
+            (uint256 x, uint256 y) = X509.ecP256Pubkey(parent, pkOff);
+            return P256.verifySignatureAllowMalleability(P256_VERIFY, sha256(tbs), X509.u256(r), X509.u256(s), x, y);
+        }
+        if (key == X509.PubkeyAlgo.EcdsaP384 && (sig == X509.SigAlgo.EcdsaSha256 || sig == X509.SigAlgo.EcdsaSha384)) {
+            (uint256 ehi, uint256 elo) = sig == X509.SigAlgo.EcdsaSha384 ? Sha384.hash(tbs) : (uint256(0), uint256(sha256(tbs)));
+            (bytes memory r, bytes memory s) = X509.parseEcdsaSig(child, sigOff, sigLen);
+            (uint256 rhi, uint256 rlo) = X509.hilo384(r);
+            (uint256 shi, uint256 slo) = X509.hilo384(s);
+            (uint256 xhi, uint256 xlo, uint256 yhi, uint256 ylo) = X509.ecP384Pubkey(parent, pkOff);
+            return P384.verify(xhi, xlo, yhi, ylo, ehi, elo, rhi, rlo, shi, slo);
+        }
+        revert UnsupportedLink(i, sig, key);
     }
 }
