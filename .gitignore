@@ -1,6 +1,6 @@
 out/
 cache/
-lib/
+/lib/
 broadcast/
 .env
 __pycache__/

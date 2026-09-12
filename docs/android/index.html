@@ -42,7 +42,7 @@ hr{border:none;border-top:1px solid var(--border);margin:28px 0}
 </head>
 <body>
 
-<h1>A Pixel 6a that proves which code it runs — on-chain</h1>
+<h1>A Pixel 6a that proves which OS image it runs — on-chain</h1>
 <p class="sub">Live attestation from a real <b>Titan M2</b>, verified in your browser against a contract on Base Sepolia.</p>
 
 <div class="hero">
@@ -59,11 +59,13 @@ chains to a root <b>Google publishes</b> — so anyone can check it, no vendor p
 <p style="margin-bottom:0">We baked our APK <code>com.edgetee.attest</code> into the read-only
 <b>system partition</b> (<code>/system/priv-app/</code>), re-signed the AVB <code>vbmeta</code> with our own
 RSA-4096 key, and re-locked the bootloader. The Titan M2 measures that <code>vbmeta</code> digest before
-Android starts, and via dm-verity it transitively covers the whole system partition — including our APK. So
-the <code>verifiedBootHash</code> the chip signs <b>is</b> a measurement of the exact code: change one byte of
-the APK → different system hashtree → different vbmeta → different digest → off the allow-list. This is the
-MRENCLAVE-style "measure the image" trust model, on a phone. Standard Key Attestation only binds the app's
-<i>signer</i>; here the code identity is the image digest itself.</p>
+Android starts, and via dm-verity it transitively covers the whole system partition. So the
+<code>verifiedBootHash</code> the chip signs <b>is</b> the measurement of that image — and you can
+<a href="./boothash/">recompute it from published inputs</a>: it is stock GrapheneOS&nbsp;2026052400 with
+<b>only the system partition changed</b>, signed by our key. Standard Key Attestation only binds the app's
+<i>signer</i>; that signer is provably removed here. <b>Open step:</b> proving exactly <i>which</i> APK sits
+in that system partition — against this digest — needs a reproducibly-built system image; see the
+<a href="./boothash/">derivation</a> for the current status.</p>
 </div>
 
 <h2>The cert chain (Google-rooted, verified offline)</h2>
@@ -100,7 +102,7 @@ change the APK without changing the system hashtree, the vbmeta, and therefore t
 <div class="panel">
 <div class="row"><div class="k">device</div><div class="v">Pixel 6a (bluejay) · GrapheneOS 2026052400 · serial 27081JEGR17677</div></div>
 <div class="row"><div class="k">deviceLocked</div><div class="v"><span class="pill">true</span> <span class="dim">— required: only a locked device enforces the measurement</span></div></div>
-<div class="row"><div class="k">verifiedBootHash</div><div class="v"><code>0xa6f60a727d5df935040c54cdd57cd0f57d5cec6eac277586d96b3a8701295a74</code> <span class="dim">(= our vbmeta digest, on the allow-list)</span></div></div>
+<div class="row"><div class="k">verifiedBootHash</div><div class="v"><code>0xa6f60a727d5df935040c54cdd57cd0f57d5cec6eac277586d96b3a8701295a74</code> <span class="dim">(= our vbmeta digest — <a href="./boothash/">recompute ↗</a>, on the allow-list)</span></div></div>
 <div class="row"><div class="k">osPatchLevel</div><div class="v mono">202605</div></div>
 <div class="row"><div class="k">challenge</div><div class="v"><code>test123</code> <span class="dim">(<code>0x74657374313233</code>, returned as userData)</span></div></div>
 <div class="row"><div class="k dim">verifiedBootState</div><div class="v dim">SelfSigned — <b>not a trust input.</b> Ignored, along with the signing key (see below)</div></div>
@@ -108,9 +110,10 @@ change the APK without changing the system hashtree, the vbmeta, and therefore t
 app's <i>signer</i> (MRSIGNER); here the signer is gone. We re-signed <code>vbmeta</code> with our own AVB key
 only as the mechanism to make the system hashtree cover our APK — but the contract never reads who signed, and
 the green/yellow boot-state <i>color</i> is just a label for that. What it checks is <code>deviceLocked</code>
-and that the <code>verifiedBootHash</code> — the measurement of the exact image — is on the allow-list. That is
-<b>MRENCLAVE: measure the code, trust no signer.</b> Change one byte of the APK → different system hashtree →
-different vbmeta → different digest → off the list.</div>
+and that the <code>verifiedBootHash</code> — the measurement of the image — is on the allow-list. The signer is
+<b>provably</b> removed: <a href="./boothash/">recompute the digest</a> and it is stock GrapheneOS with only the
+system partition changed, under our published key — no signer is consulted. (Binding the digest to the
+<i>exact APK</i> in that partition is the one <a href="./boothash/">remaining open link</a>.)</div>
 </div>
 
 <h2>Verify it yourself — right now, in your browser</h2>
@@ -134,9 +137,11 @@ to a Google-published root; the chain verifies; <code>deviceLocked=true</code>; 
 <code>verifiedBootHash</code> the chip signed equals the vbmeta digest that — via dm-verity — measures the exact
 system partition holding our APK.</p>
 <p style="margin-top:14px"><span class="pill warn">measure the image</span> Code identity here is the
-<b>image digest</b>, not the signer. Modify the APK and you get a different system hashtree, a different vbmeta,
-and a different <code>verifiedBootHash</code> — which is no longer on the allow-list, so the contract rejects it.
-This is the property standard Key Attestation could not give.</p>
+<b>image digest</b>, not the signer — and it's not our word: <a href="./boothash/">recompute <code>0xa6f6…</code></a>
+and confirm it is stock GrapheneOS 2026052400 with only the system partition changed, signed by our published
+key. The signer is genuinely out of the trust model. <b>Honest open link:</b> tying that digest to the
+<i>exact APK</i> in the system partition needs a reproducibly-built system image — that image drifted and isn't
+yet republished, so this last preimage step is <a href="./boothash/">not closed</a>.</p>
 <p style="margin-bottom:0"><small>Trust model: you trust <b>Google</b> as the silicon root (the cert chain) and
 the owner's <b>allow-list of image digests</b> (<code>allowedBootHashes</code>). You do <b>not</b> trust the
 operator, a cloud, or any server — the check runs in a public contract. Honest caveat: the allow-list pins

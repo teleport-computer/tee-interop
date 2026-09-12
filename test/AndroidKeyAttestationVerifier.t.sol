@@ -48,7 +48,7 @@ contract AndroidKeyAttestationVerifierTest is Test {
         inputs[2] = challenge;
         // Run via the project venv where eth_abi + cryptography are installed.
         string[] memory cmd = new string[](2);
-        cmd[0] = "/home/amiller/projects/dstack/edge-tee/rt1180-se051/firmware/.venv/bin/python";
+        cmd[0] = "python3";
         // Re-pack as a single ffi call: python <args>
         string[] memory full = new string[](inputs.length + 1);
         full[0] = cmd[0];
