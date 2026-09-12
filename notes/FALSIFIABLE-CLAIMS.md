@@ -19,7 +19,7 @@ Form:
 
 ## C1 — `codeId` = vbmeta digest identifies the supervisor code (Pixel 6a appliance)
 
-**Status: open, untested.** Suspected falsifier known; device test pending.
+**Status: open.** AOSP baseline confirmed 2026-09-12 on an API-34 userdebug emulator: a same-signer APK with the same versionCode installs over the `/system/priv-app` copy (`adb install -r` → Success), `codePath` moves to `/data/app/…`, `UPDATED_SYSTEM_APP` is set, the appId is unchanged and its keystore rows remain usable; a different signer is refused with `INSTALL_FAILED_UPDATE_INCOMPATIBLE`. Evidence: `docs/android/challenges/c1/aosp-emulator-2026-09-12.md`. GrapheneOS device test pending.
 
 **Public inputs.** Allowlisted digest `D = 485bd4400c97…9856` (`AndroidKeyAttestationVerifier`
 `0x78c8c36E…` on Base Sepolia, `allowedBootHashes(D) == true`); the supervisor APK
@@ -59,11 +59,15 @@ issue-template pattern). v2: `Challenge.sol` paying on `verifyAllowlisted(proof)
 leaf-key signature over the canary — requires `_verifyChain` unstubbed (`contracts/lib/`
 P-256/P-384/RSA ports; `test/P384.t.sol` passes).
 
-**What the outcome changes.** Installs and runs → C1 is false as stated; ship with
-`REQUIRE_SYSTEM_INSTALL = true`, make the verifier check the supervisor's own `sourceDir`
-and `updated` flag from inside the signed head, re-post C1. Refused → C1 stands on a
-GrapheneOS package-manager property that must be cited and re-tested on every rebase.
-Either way the debug signer goes.
+**What the outcome changes.** Installs and runs → C1 is false as stated. No app-level fix
+exists: the shadow signs the head, so it can write any install source it likes, and the
+in-app guard lives in the code the shadow replaces. The only fields it cannot forge are
+what Titan M2 signs — `verifiedBootHash` and `attestationApplicationId` (package + signer)
+— and both are unchanged. The fix is to make a same-signer APK impossible: a single-use
+signing key destroyed after the build (cert hash in the release manifest) or a
+dstack-encumbered signer; then Android refuses the update on any build. Refused → C1
+stands on a GrapheneOS package-manager property, cited and re-tested on every rebase; the
+signer still goes, so the claim does not rest on one OS feature.
 
 References: `edge-tee/pixel-attest/NOTES-trust-model-references.md` §0 (private repo;
 the verbatim AOSP/GrapheneOS quotes are reproduced in the issue).
