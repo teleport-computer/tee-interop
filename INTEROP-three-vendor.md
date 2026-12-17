@@ -5,6 +5,18 @@ Three different-vendor TEEs registered as peers in one on-chain registry on **Ba
 
 Supersedes `INTEROP-silabs-dstack.md`, which covered the first two.
 
+**Redeployed 2026-12-17.** The contracts below were owned by a deployer key that leaked in September 2026, so the registry and its three verifiers were redeployed, from the same creation bytecode, by `0x97883cb4B2f21530277F86490d8881654E36E6aA`:
+
+| Contract | Address |
+|---|---|
+| TEEBridge | `0xcd08e9c78e746b5cc887bb5d4240f76cb92604ea` |
+| SilabsVerifier | `0xff10de143a84ab2d079f9015f02cc55a7027ff8c` |
+| DstackVerifier | `0x8121bcc168077c579e2341c6980e5ff2cc6ced5b` (KMS roots `0xd5bdeb03…`, `0x52d3CF51…`) |
+| Stm32SecureManagerVerifier | `0x7e6cfcd0f7dc81a7eb7060b7e459c9fd32d441c4` |
+| AppAttestIVerifier ([app-attest-onchain](https://github.com/safehivemind/app-attest-onchain)) | `0x1ad3c99A2a0fDDc6187A1c660B15311d7036Ee37` |
+
+Members: the SiLabs and STM32 boards, re-registered from their original proofs (same member ids); the paper demo's dstack CVM (app `0x2a45f45c…`, policy locked, member `0x2ca8672c…`); and a Mac running the App Attest check-in app (build `0xeb32b2d8…`, member `0x4cfa9c3b…`). The old dstack member `0x63ca2560…` was not carried over, because its key was exposed (see `INTEROP-silabs-dstack.md`). The tables below describe the original deployment.
+
 ## Deployed (Base Sepolia)
 
 | Contract | Address |
